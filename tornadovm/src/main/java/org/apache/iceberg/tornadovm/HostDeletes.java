@@ -661,6 +661,21 @@ final class HostDeletes {
     return FOOTERS.get(path, HostDeletes::readFooter).schema();
   }
 
+  /** Whether a data file stores row lineage columns of its own ({@code _row_id} or the like). */
+  static boolean storesLineage(String path) {
+    MessageType footer = footerSchema(path);
+    for (int i = 0; i < footer.getFieldCount(); i++) {
+      org.apache.parquet.schema.Type column = footer.getType(i);
+      if (column.getId() != null
+          && (column.getId().intValue() == MetadataColumns.ROW_ID.fieldId()
+              || column.getId().intValue()
+                  == MetadataColumns.LAST_UPDATED_SEQUENCE_NUMBER.fieldId())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * The bytes a string column of a data file decodes to, from its footer's size statistics, or -1
    * when the writer did not record them.

@@ -241,6 +241,25 @@ public final class DeviceMergeOnReadScan implements MergeOnReadScan, AutoCloseab
     }
   }
 
+  /**
+   * Why the device cannot rewrite these files of the table as one group, or null. A v3 table's
+   * device rewrite derives each row's lineage from its file's first row id; a file that already
+   * stores lineage columns (Spark's UPDATE writes them) is left to Spark's runner, which carries
+   * them. Read from the files' Parquet footers, before any device work.
+   */
+  public static String unsupportedRewrite(Table table, List<FileScanTask> tasks) {
+    if (org.apache.iceberg.TableUtil.formatVersion(table) < 3) {
+      return null;
+    }
+    for (FileScanTask task : tasks) {
+      String location = task.file().location();
+      if (HostDeletes.storesLineage(LocalFiles.path(location, table.io()))) {
+        return "a data file stores row lineage columns: " + location;
+      }
+    }
+    return null;
+  }
+
   @Override
   public ScanMetrics metrics() {
     return metrics;

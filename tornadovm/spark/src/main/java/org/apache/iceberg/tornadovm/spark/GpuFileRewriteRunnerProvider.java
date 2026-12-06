@@ -55,6 +55,10 @@ public class GpuFileRewriteRunnerProvider implements FileRewriteRunnerProvider {
   static final java.util.concurrent.atomic.AtomicLong GROUPS =
       new java.util.concurrent.atomic.AtomicLong();
 
+  /** File groups this runner handed to Spark's runner (files the device cannot rewrite). */
+  static final java.util.concurrent.atomic.AtomicLong SPARK_GROUPS =
+      new java.util.concurrent.atomic.AtomicLong();
+
   /** The Spark configuration key that keeps rewrites on the CPU while reads use the GPU. */
   public static final String REWRITE_ENABLED = "spark.iceberg.gpu.rewrite.enabled";
 
@@ -132,14 +136,57 @@ public class GpuFileRewriteRunnerProvider implements FileRewriteRunnerProvider {
     }
 
     @Override
-    public void init(Map<String, String> options) {}
+    public void init(Map<String, String> options) {
+      this.options = options;
+    }
+
+    private Map<String, String> options = Map.of();
+    private FileRewriteRunner<FileGroupInfo, FileScanTask, DataFile, RewriteFileGroup> sparkRunner;
+
+    /** Spark's own bin-pack runner (package-private in Iceberg), for groups the device declines. */
+    @SuppressWarnings("unchecked")
+    private FileRewriteRunner<FileGroupInfo, FileScanTask, DataFile, RewriteFileGroup> spark() {
+      if (sparkRunner == null) {
+        try {
+          java.lang.reflect.Constructor<?> constructor =
+              Class.forName("org.apache.iceberg.spark.actions.SparkBinPackFileRewriteRunner")
+                  .getDeclaredConstructor(SparkSession.class, Table.class);
+          constructor.setAccessible(true);
+          sparkRunner =
+              (FileRewriteRunner<FileGroupInfo, FileScanTask, DataFile, RewriteFileGroup>)
+                  constructor.newInstance(spark, table);
+          sparkRunner.init(options);
+        } catch (ReflectiveOperationException e) {
+          throw new IllegalStateException("Spark's bin-pack runner is not available", e);
+        }
+      }
+      return sparkRunner;
+    }
 
     /**
      * Rewrites the group where the GPU is: in this JVM in local mode, else in a one-task Spark job
-     * on an executor, which writes the files and sends back their {@link DataFile}s.
+     * on an executor, which writes the files and sends back their {@link DataFile}s. A group the
+     * device cannot rewrite as Spark's bin-pack would -- known from the files' footers before any
+     * device work, or reported by the device scan -- is rewritten by Spark's runner instead.
      */
     @Override
     public Set<DataFile> rewrite(RewriteFileGroup group) {
+      String reason = DeviceMergeOnReadScan.unsupportedRewrite(table, group.fileScanTasks());
+      if (reason != null) {
+        LOG.info("Rewriting a group of {} with Spark: {}", table.name(), reason);
+        SPARK_GROUPS.incrementAndGet();
+        return spark().rewrite(group);
+      }
+      try {
+        return rewriteOnDevice(group);
+      } catch (UnsupportedOperationException e) {
+        LOG.info("Rewriting a group of {} with Spark", table.name(), e);
+        SPARK_GROUPS.incrementAndGet();
+        return spark().rewrite(group);
+      }
+    }
+
+    private Set<DataFile> rewriteOnDevice(RewriteFileGroup group) {
       List<DataFile> written;
       if (spark.sparkContext().isLocal()) {
         written = rewriteHere(table, group.fileScanTasks(), group.maxOutputFileSize());
