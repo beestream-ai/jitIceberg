@@ -81,6 +81,7 @@ public final class ConcurrentConvertBench {
 
     AtomicBoolean stop = new AtomicBoolean();
     AtomicInteger writerCommits = new AtomicInteger();
+    AtomicInteger writerRetries = new AtomicInteger();
     long rows = totalRows;
     Thread writer =
         new Thread(
@@ -92,8 +93,18 @@ public final class ConcurrentConvertBench {
                 List<Object> keys = randomIds(keysPerCommit, rows, random);
                 oracleWriter.refresh();
                 MorTables.deleteEqual(oracleWriter, "id", keys);
-                raceWriter.refresh();
-                MorTables.deleteEqual(raceWriter, "id", keys);
+                // The same keys must reach the race table, or the two tables differ by the writer's
+                // loss rather than by the conversion: a commit that exhausts Iceberg's retries against
+                // the conversion's commits is retried here (and counted), never dropped.
+                while (true) {
+                  try {
+                    raceWriter.refresh();
+                    MorTables.deleteEqual(raceWriter, "id", keys);
+                    break;
+                  } catch (CommitFailedException e) {
+                    writerRetries.incrementAndGet();
+                  }
+                }
                 writerCommits.incrementAndGet();
                 try {
                   Thread.sleep(intervalMs);
@@ -156,14 +167,15 @@ public final class ConcurrentConvertBench {
             && Math.abs(converted[1] - expected[1]) <= 1e-6 * Math.abs(expected[1]);
     System.out.printf(
         Locale.ROOT,
-        "summary,%s,%s,attempts=%d committed=%d failed=%d writer_commits=%d live_rows=%d oracle_rows=%d"
-            + " answers_equal=%s%n",
+        "summary,%s,%s,attempts=%d committed=%d failed=%d writer_commits=%d writer_retries=%d"
+            + " live_rows=%d oracle_rows=%d answers_equal=%s%n",
         name,
         engine,
         attempts,
         committed,
         failed,
         writerCommits.get(),
+        writerRetries.get(),
         (long) converted[0],
         (long) expected[0],
         equal ? "yes" : "no");
