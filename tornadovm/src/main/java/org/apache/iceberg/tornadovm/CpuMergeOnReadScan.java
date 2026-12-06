@@ -193,7 +193,9 @@ public final class CpuMergeOnReadScan implements MergeOnReadScan {
     List<String> keys = Lists.newArrayList();
     Set<DeleteFile> equality = Sets.newHashSet();
     Set<DeleteFile> replaced = Sets.newHashSet();
-    try (CloseableIterable<FileScanTask> planned = table.newScan().planFiles()) {
+    // the snapshot the commit validates against (planning the current one raced the writers)
+    try (CloseableIterable<FileScanTask> planned =
+        table.newScan().useSnapshot(snapshotId).planFiles()) {
       for (FileScanTask task : planned) {
         for (DeleteFile delete : task.deletes()) {
           if (delete.content() == org.apache.iceberg.FileContent.EQUALITY_DELETES) {
@@ -255,8 +257,7 @@ public final class CpuMergeOnReadScan implements MergeOnReadScan {
         table
             .newRowDelta()
             .validateFromSnapshot(snapshotId)
-            .validateNoConflictingDeleteFiles()
-            .validateDeletedFiles()
+            .validateDeletedFiles()   // the same validation as the device path; see its javadoc
             .validateDataFilesExist(DeviceMergeOnReadScan.referencedDataFiles(vectors));
     equality.forEach(delta::removeDeletes);
     replaced.forEach(delta::removeDeletes);

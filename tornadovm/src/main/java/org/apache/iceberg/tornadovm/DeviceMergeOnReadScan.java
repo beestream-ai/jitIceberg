@@ -931,7 +931,16 @@ public final class DeviceMergeOnReadScan implements MergeOnReadScan, AutoCloseab
    * all of its deleted rows: the equality hits and its earlier deletion vector or file-scoped
    * position deletes, which the same {@code RowDelta} replaces. The equality-delete files are
    * removed with them: every data file they apply to was planned, so none still needs them.
-   * Validated against the snapshot that was planned; a concurrent delete fails the commit.
+   *
+   * <p>Validated against the snapshot that was planned, for what can actually conflict: an
+   * equality-delete file or an earlier vector this commit removes that a concurrent commit removed
+   * first (another conversion, a compaction); a data file a new vector points at that a concurrent
+   * rewrite removed; and a concurrent deletion vector for a data file this commit writes one for
+   * (Iceberg checks that on every commit that adds vectors: one vector per data file). A
+   * concurrent equality-delete file does not conflict: its sequence number is above every planned
+   * data file's, so it keeps applying to them after this commit, as does a v2 position-delete
+   * file. Rejecting every new delete file instead ({@code validateNoConflictingDeleteFiles}) made
+   * every conversion attempt fail while a CDC writer kept committing equality deletes.
    */
   public ConversionResult convertEqualityDeletes() {
     if (filter.op() != Expression.Operation.TRUE) {
@@ -1064,7 +1073,11 @@ public final class DeviceMergeOnReadScan implements MergeOnReadScan, AutoCloseab
           start,
           tasks,
           Set.of(),
-          delta -> delta.conflictDetectionFilter(matching).validateNoConflictingDataFiles());
+          delta ->
+              delta
+                  .conflictDetectionFilter(matching)
+                  .validateNoConflictingDataFiles()
+                  .validateNoConflictingDeleteFiles());
     } finally {
       HostDeletes.forget(keyFile.location());
     }
@@ -1194,7 +1207,6 @@ public final class DeviceMergeOnReadScan implements MergeOnReadScan, AutoCloseab
         table
             .newRowDelta()
             .validateFromSnapshot(snapshotId)
-            .validateNoConflictingDeleteFiles()
             .validateDeletedFiles()
             .validateDataFilesExist(referencedDataFiles(vectors));
     validate.accept(delta);
