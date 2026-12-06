@@ -738,7 +738,16 @@ final class HostDeletes {
           }
           int id = column.getId().intValue();
           long previous = bytes.getOrDefault(id, 0L);
-          bytes.put(id, previous < 0 || unencoded.isEmpty() ? -1 : previous + unencoded.get());
+          // Writers before parquet-java 1.14 (Spark 3.5's) leave out size statistics. Then a
+          // chunk's uncompressed size bounds its decoded strings from above when it is plain
+          // encoded (values plus 4-byte lengths), and is still a far better guess than 16 bytes a
+          // row when it is not: CH-benCHmark's stock.s_data (26-50 random characters) decoded to
+          // 18 MB in a column sized at 16 MB from that guess.
+          long chunkBytes =
+              unencoded.isPresent()
+                  ? unencoded.get()
+                  : Math.max(16L * chunk.getValueCount(), chunk.getTotalUncompressedSize());
+          bytes.put(id, previous < 0 ? -1 : previous + chunkBytes);
         }
       }
       unbounded.forEach(bounds::remove);

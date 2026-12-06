@@ -523,6 +523,17 @@ public final class DeviceMergeOnReadScan implements MergeOnReadScan, AutoCloseab
     return outOfDeviceMemory(failure);
   }
 
+  /** cuDF's string reader refused a column larger than the stride it was given. */
+  static boolean stringsBeyondStride(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      String message = cause.getMessage();
+      if (message != null && message.contains("a column was sized for")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private static boolean outOfDeviceMemory(Throwable failure) {
     for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
       if (cause instanceof uk.ac.manchester.tornado.api.exceptions.TornadoOutOfMemoryException) {
@@ -1424,6 +1435,14 @@ public final class DeviceMergeOnReadScan implements MergeOnReadScan, AutoCloseab
       try {
         write(planned, order, written, start, REWRITE_STREAMS);
       } catch (RuntimeException e) {
+        if (stringsBeyondStride(e)) {
+          // A string column decoded to more than its share of the buffer (the footers'
+          // estimate was low): nothing was truncated, the device refused. Drop what the group
+          // wrote and let the caller rewrite it another way (Spark's runner).
+          discard(written);
+          throw new UnsupportedOperationException(
+              "A string column decodes beyond its estimated size: " + e.getMessage(), e);
+        }
         if (!outOfDeviceMemory(e)) {
           throw e;
         }
